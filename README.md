@@ -177,3 +177,5 @@ Este passo é validado pelo teste automatizado  `tests.test_names`.
 Certifique-se que, quando um usuário fecha a conexão, você está retirando o nome dele da lista de membros dos canais dos quais ele fazia parte.
 
 Este passo é validado pelo teste automatizado `tests.test_disconnect`.
+
+## topdemais parabens
