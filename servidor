@@ -106,7 +106,17 @@ def processar_mensagem(conexao, linha):
             conexao.enviar(b':server 001 ' + novo_nick + b' :Welcome\r\n')
             conexao.enviar(b':server 422 ' + novo_nick + b' :MOTD File is missing\r\n')
         else:
-            conexao.enviar(b':' + nick_antigo + b' NICK ' + novo_nick + b'\r\n')
+            # Notifica o próprio usuário e todos que estão em canais comuns
+            mensagem_nick = b':' + nick_antigo + b' NICK ' + novo_nick + b'\r\n'
+            conexao.enviar(mensagem_nick)
+
+            # Coleta todos os usuários que devem ser notificados (canais em comum)
+            notificados = set()
+            for canal in user_channels.get(conexao, []):
+                for membro in channels.get(canal, []):
+                    if membro != conexao and membro not in notificados:
+                        notificados.add(membro)
+                        membro.enviar(mensagem_nick)
 
     # ------------------------------------------------------------------
     # PASSO 5 e 6 — Comando PRIVMSG
@@ -157,11 +167,6 @@ def processar_mensagem(conexao, linha):
     #
     # Nome válido — envia a TODOS os membros (incluindo quem entrou):
     #   :<nick> JOIN :<#canal>
-    #
-    # # PASSO 9 — Lista de membros enviada após o JOIN:
-    #   Envia mensagem(ns) 353 com os nicks em ordem alfabética.
-    #   Cada mensagem 353 tem no máximo 512 caracteres (incluindo \r\n).
-    #   Finaliza com mensagem 366.
     # ------------------------------------------------------------------
     elif linha.upper().startswith(b'JOIN'):
         partes = linha.split(b' ', 1)
@@ -186,12 +191,14 @@ def processar_mensagem(conexao, linha):
         if canal not in user_channels[conexao]:
             user_channels[conexao].append(canal)
 
+        # Notifica todos os membros (incluindo quem entrou)
         resposta = b':' + conexao.nick + b' JOIN :' + canal_original + b'\r\n'
         for membro in channels[canal]:
             membro.enviar(resposta)
-    # ----------------------------------------------------------------
+
+        # ------------------------------------------------------------------
         # PASSO 9 — Envio da lista de membros (mensagens 353 e 366)
-        # ----------------------------------------------------------------
+        # ------------------------------------------------------------------
         # O prefixo fixo de cada mensagem 353 é:
         #   :server 353 <nick> = <#canal> :
         #
@@ -201,7 +208,7 @@ def processar_mensagem(conexao, linha):
         # iniciamos uma nova.
         #
         # Ao final, sempre enviamos a mensagem 366 para sinalizar o fim da lista.
-        # ----------------------------------------------------------------
+        # ------------------------------------------------------------------
         prefixo = b':server 353 ' + conexao.nick + b' = ' + canal_original + b' :'
 
         # Coleta e ordena os nicks de todos os membros do canal
@@ -237,6 +244,7 @@ def processar_mensagem(conexao, linha):
             b':server 366 ' + conexao.nick + b' ' + canal_original +
             b' :End of /NAMES list.\r\n'
         )
+
     # ------------------------------------------------------------------
     # PASSO 7 — Comando PART
     # ------------------------------------------------------------------
@@ -290,19 +298,57 @@ def processar_mensagem(conexao, linha):
 # ==============================================================================
 
 def sair(conexao):
+    """
+    Chamada quando uma conexão é encerrada (dados == b'' em dados_recebidos).
+
+    PASSO 8 — Notificação de desconexão (QUIT)
+    ------------------------------------------------------------------
+    Antes de remover o usuário dos canais, notificamos todos os outros
+    membros que estejam em pelo menos um canal em comum com ele.
+
+    A mensagem enviada é:
+        :<nick> QUIT :Connection closed
+
+    Usamos um set para evitar enviar a mesma mensagem duas vezes para
+    alguém que compartilhe mais de um canal com o usuário que saiu.
+
+    O try/except em volta do enviar ignora silenciosamente conexões que
+    já foram fechadas pelo cliente antes de receberem a notificação.
+    Sem ele, o servidor geraria BrokenPipeError em loop, travando o
+    workflow de testes no GitHub Actions.
+
+    PASSO 10 — Limpeza completa ao desconectar
+    ------------------------------------------------------------------
+    Garantimos que:
+      1. O nick é removido do dicionário global de usuários.
+      2. O usuário é removido da lista de membros de cada canal.
+      3. Se algum canal ficar vazio após a saída, ele é removido.
+      4. A entrada do usuário em user_channels é deletada.
+
+    A ordem importa: coletamos e enviamos as notificações ANTES de
+    remover o usuário dos canais, pois precisamos saber de quais
+    canais ele fazia parte para descobrir quem notificar.
+
+    O list() no for evita erro de iteração sobre lista sendo modificada.
+    """
     print(conexao, 'conexão fechada')
 
-    # PASSO 8 — Notifica usuários em canais comuns antes de qualquer limpeza
-    # Usamos set para não enviar a mesma mensagem duas vezes para quem
-    # compartilha mais de um canal com o usuário que saiu.
+    # ------------------------------------------------------------------
+    # PASSO 8 — Enviar QUIT para usuários em canais comuns
+    # ------------------------------------------------------------------
     if conexao.nick != b'*':
         mensagem_quit = b':' + conexao.nick + b' QUIT :Connection closed\r\n'
+
+        # Coleta os destinatários sem repetição usando um set
         notificados = set()
         for canal in user_channels.get(conexao, []):
             for membro in channels.get(canal, []):
                 if membro != conexao and membro not in notificados:
                     notificados.add(membro)
-                    membro.enviar(mensagem_quit)
+                    try:
+                        membro.enviar(mensagem_quit)
+                    except:
+                        pass
 
     # ------------------------------------------------------------------
     # PASSO 10 — Limpeza: remove o usuário de todos os canais e dicionários
@@ -312,10 +358,11 @@ def sair(conexao):
         users.pop(conexao.nick.lower(), None)
 
     # Remove o usuário de cada canal em que estava inscrito
+    # list() evita erro de iteração sobre lista sendo modificada
     for canal in list(user_channels.get(conexao, [])):
         if canal in channels:
             channels[canal].remove(conexao)
-            # Passo 10: canal vazio → removido do dicionário
+            # Canal vazio → removido do dicionário
             if not channels[canal]:
                 del channels[canal]
 
