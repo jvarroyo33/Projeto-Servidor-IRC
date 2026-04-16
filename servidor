@@ -3,36 +3,338 @@ import asyncio
 from tcp import Servidor
 import re
 
+# ==============================================================================
+# ESTADO GLOBAL DO SERVIDOR
+# ==============================================================================
+
+# PASSO 4: nick (lowercase) → conexão
+users = {}
+
+# PASSO 6: nome do canal (lowercase) → lista de conexões dos membros
+channels = {}
+
+# PASSO 6: conexão → lista de canais (lowercase) em que o usuário está
+user_channels = {}
+
+# ==============================================================================
+# UTILITÁRIOS
+# ==============================================================================
 
 def validar_nome(nome):
+    """Valida se um nome (nick ou canal) segue as regras do protocolo IRC.
+    Deve começar com letra e conter apenas letras, números, _ e -."""
     return re.match(br'^[a-zA-Z][a-zA-Z0-9_-]*$', nome) is not None
 
-
-def sair(conexao):
-    print(conexao, 'conexão fechada')
-    conexao.fechar()
-
+# ==============================================================================
+# PASSO 2 — Fragmentação de mensagens
+# ------------------------------------------------------------------------------
+# Dados TCP podem chegar picados ou agrupados. Solução: buffer por conexão.
+# Acumulamos os dados e só processamos quando encontramos '\r\n'.
+# O fragmento incompleto fica no buffer para a próxima chamada.
+# ==============================================================================
 
 def dados_recebidos(conexao, dados):
     if dados == b'':
         return sair(conexao)
-    print(conexao, dados)
 
+    conexao.buffer += dados
+
+    while b'\r\n' in conexao.buffer:
+        linha, conexao.buffer = conexao.buffer.split(b'\r\n', 1)
+        if linha:
+            processar_mensagem(conexao, linha)
+
+# ==============================================================================
+# PROCESSADOR DE MENSAGENS
+# ==============================================================================
+
+def processar_mensagem(conexao, linha):
+    """Recebe uma linha completa (sem \\r\\n) e executa o comando IRC."""
+    print(conexao, linha)
+
+    # ------------------------------------------------------------------
+    # PASSO 1 — Comando PING
+    # ------------------------------------------------------------------
+    # Recebido:  PING <payload>
+    # Resposta:  :server PONG server :<payload>
+    # ------------------------------------------------------------------
+    if linha.upper().startswith(b'PING'):
+        partes = linha.split(b' ', 1)
+        payload = partes[1] if len(partes) > 1 else b''
+        conexao.enviar(b':server PONG server :' + payload + b'\r\n')
+
+    # ------------------------------------------------------------------
+    # PASSO 3 e 4 — Comando NICK
+    # ------------------------------------------------------------------
+    # Recebido:  NICK <apelido>
+    #
+    # Inválido:  :server 432 <nick_atual> <apelido> :Erroneous nickname
+    # Em uso:    :server 433 <nick_atual> <apelido> :Nickname is already in use
+    # 1º nick:   :server 001 + :server 422
+    # Troca:     :<nick_antigo> NICK <nick_novo>
+    # ------------------------------------------------------------------
+    elif linha.upper().startswith(b'NICK'):
+        partes = linha.split(b' ', 1)
+        if len(partes) < 2 or partes[1].strip() == b'':
+            return
+
+        novo_nick = partes[1].strip()
+
+        if not validar_nome(novo_nick):
+            conexao.enviar(
+                b':server 432 ' + conexao.nick + b' ' + novo_nick +
+                b' :Erroneous nickname\r\n'
+            )
+            return
+
+        if novo_nick.lower() in users:
+            conexao.enviar(
+                b':server 433 ' + conexao.nick + b' ' + novo_nick +
+                b' :Nickname is already in use\r\n'
+            )
+            return
+
+        nick_antigo = conexao.nick
+
+        if nick_antigo != b'*':
+            del users[nick_antigo.lower()]
+
+        conexao.nick = novo_nick
+        users[novo_nick.lower()] = conexao
+
+        if nick_antigo == b'*':
+            conexao.enviar(b':server 001 ' + novo_nick + b' :Welcome\r\n')
+            conexao.enviar(b':server 422 ' + novo_nick + b' :MOTD File is missing\r\n')
+        else:
+            conexao.enviar(b':' + nick_antigo + b' NICK ' + novo_nick + b'\r\n')
+
+    # ------------------------------------------------------------------
+    # PASSO 5 e 6 — Comando PRIVMSG
+    # ------------------------------------------------------------------
+    # Recebido:  PRIVMSG <destino> :<mensagem>
+    #
+    # PASSO 5 — Destino é usuário (não começa com #):
+    #   Envia: :<remetente> PRIVMSG <destino> :<mensagem>
+    #   Se não existir → ignora silenciosamente
+    #
+    # PASSO 6 — Destino é canal (começa com #):
+    #   Envia a todos os membros EXCETO o remetente
+    #   Se canal não existir → ignora silenciosamente
+    # ------------------------------------------------------------------
+    elif linha.upper().startswith(b'PRIVMSG'):
+        partes = linha.split(b' ', 2)
+        if len(partes) < 3:
+            return
+
+        destino  = partes[1]
+        mensagem = partes[2]
+
+        if destino.startswith(b'#'):
+            canal = destino.lower()
+            if canal in channels:
+                resposta = (
+                    b':' + conexao.nick + b' PRIVMSG ' +
+                    destino + b' ' + mensagem + b'\r\n'
+                )
+                for membro in channels[canal]:
+                    if membro != conexao:
+                        membro.enviar(resposta)
+        else:
+            conn_destino = users.get(destino.lower())
+            if conn_destino:
+                conn_destino.enviar(
+                    b':' + conexao.nick + b' PRIVMSG ' +
+                    destino + b' ' + mensagem + b'\r\n'
+                )
+
+    # ------------------------------------------------------------------
+    # PASSO 6 — Comando JOIN
+    # ------------------------------------------------------------------
+    # Recebido:  JOIN <#canal>
+    #
+    # Nome inválido:
+    #   :server 403 <canal> :No such channel
+    #
+    # Nome válido — envia a TODOS os membros (incluindo quem entrou):
+    #   :<nick> JOIN :<#canal>
+    #
+    # # PASSO 9 — Lista de membros enviada após o JOIN:
+    #   Envia mensagem(ns) 353 com os nicks em ordem alfabética.
+    #   Cada mensagem 353 tem no máximo 512 caracteres (incluindo \r\n).
+    #   Finaliza com mensagem 366.
+    # ------------------------------------------------------------------
+    elif linha.upper().startswith(b'JOIN'):
+        partes = linha.split(b' ', 1)
+        if len(partes) < 2:
+            return
+
+        canal_original = partes[1].strip()
+        canal = canal_original.lower()
+
+        if not canal_original.startswith(b'#') or not validar_nome(canal_original[1:]):
+            conexao.enviar(b':server 403 ' + canal_original + b' :No such channel\r\n')
+            return
+
+        if canal not in channels:
+            channels[canal] = []
+
+        if conexao not in channels[canal]:
+            channels[canal].append(conexao)
+
+        if conexao not in user_channels:
+            user_channels[conexao] = []
+        if canal not in user_channels[conexao]:
+            user_channels[conexao].append(canal)
+
+        resposta = b':' + conexao.nick + b' JOIN :' + canal_original + b'\r\n'
+        for membro in channels[canal]:
+            membro.enviar(resposta)
+    # ----------------------------------------------------------------
+        # PASSO 9 — Envio da lista de membros (mensagens 353 e 366)
+        # ----------------------------------------------------------------
+        # O prefixo fixo de cada mensagem 353 é:
+        #   :server 353 <nick> = <#canal> :
+        #
+        # Os nicks dos membros são ordenados alfabeticamente (case-insensitive)
+        # e acumulados na linha. Quando adicionar mais um nick ultrapassaria
+        # o limite de 512 bytes (incluindo \r\n), enviamos a linha atual e
+        # iniciamos uma nova.
+        #
+        # Ao final, sempre enviamos a mensagem 366 para sinalizar o fim da lista.
+        # ----------------------------------------------------------------
+        prefixo = b':server 353 ' + conexao.nick + b' = ' + canal_original + b' :'
+
+        # Coleta e ordena os nicks de todos os membros do canal
+        membros_sorted = sorted(
+            [m.nick for m in channels[canal]],
+            key=lambda n: n.lower()
+        )
+
+        linha_atual = prefixo
+        primeiro = True
+
+        for nick in membros_sorted:
+            # Separador entre nicks (não coloca espaço antes do primeiro)
+            separador = b'' if primeiro else b' '
+            candidato = linha_atual + separador + nick
+
+            # +2 para o \r\n que será adicionado ao enviar
+            if len(candidato) + 2 > 512 and not primeiro:
+                # A linha atual está cheia: envia e começa uma nova
+                conexao.enviar(linha_atual + b'\r\n')
+                linha_atual = prefixo + nick
+            else:
+                linha_atual = candidato
+
+            primeiro = False
+
+        # Envia o restante (ou a única linha, se todos couberam)
+        if not primeiro:
+            conexao.enviar(linha_atual + b'\r\n')
+
+        # Sinaliza o fim da lista de nomes
+        conexao.enviar(
+            b':server 366 ' + conexao.nick + b' ' + canal_original +
+            b' :End of /NAMES list.\r\n'
+        )
+    # ------------------------------------------------------------------
+    # PASSO 7 — Comando PART
+    # ------------------------------------------------------------------
+    # Recebido:  PART <#canal> [:mensagem opcional — deve ser ignorada]
+    #
+    # Envia a TODOS os membros do canal (incluindo quem saiu):
+    #   :<nick> PART <#canal>
+    #
+    # ATENÇÃO: o cliente pode enviar "PART #canal :motivo de saída"
+    # O servidor deve ignorar o motivo e usar apenas o nome do canal.
+    # Por isso usamos split(b' ', 2) e pegamos só partes[1].
+    #
+    # Ordem importa:
+    #   1. Coleta membros ANTES de remover quem saiu
+    #   2. Envia notificação para todos (incluindo quem saiu)
+    #   3. Remove o usuário do canal
+    #   4. Se o canal ficou vazio, remove do dicionário
+    # ------------------------------------------------------------------
+    elif linha.upper().startswith(b'PART'):
+        # split em até 3 partes: ['PART', '#canal', ':motivo opcional']
+        partes = linha.split(b' ', 2)
+        if len(partes) < 2:
+            return
+
+        # Pega apenas o nome do canal — ignora qualquer motivo após ele
+        canal_original = partes[1].strip()
+        canal = canal_original.lower()
+
+        if canal not in channels or conexao not in channels[canal]:
+            return
+
+        # 1. Copia membros ANTES de remover (para notificar quem saiu também)
+        membros = list(channels[canal])
+
+        # 2. Notifica todos (incluindo quem saiu)
+        resposta = b':' + conexao.nick + b' PART ' + canal_original + b'\r\n'
+        for membro in membros:
+            membro.enviar(resposta)
+
+        # 3. Remove o usuário do canal
+        channels[canal].remove(conexao)
+        if conexao in user_channels:
+            user_channels[conexao].remove(canal)
+
+        # 4. Remove o canal se ficou vazio
+        if not channels[canal]:
+            del channels[canal]
+
+# ==============================================================================
+# GERENCIAMENTO DE CONEXÕES
+# ==============================================================================
+
+def sair(conexao):
+    print(conexao, 'conexão fechada')
+
+    # PASSO 8 — Notifica usuários em canais comuns antes de qualquer limpeza
+    # Usamos set para não enviar a mesma mensagem duas vezes para quem
+    # compartilha mais de um canal com o usuário que saiu.
+    if conexao.nick != b'*':
+        mensagem_quit = b':' + conexao.nick + b' QUIT :Connection closed\r\n'
+        notificados = set()
+        for canal in user_channels.get(conexao, []):
+            for membro in channels.get(canal, []):
+                if membro != conexao and membro not in notificados:
+                    notificados.add(membro)
+                    membro.enviar(mensagem_quit)
+
+    # ------------------------------------------------------------------
+    # PASSO 10 — Limpeza: remove o usuário de todos os canais e dicionários
+    # ------------------------------------------------------------------
+    # Remove o nick do índice global
+    if conexao.nick != b'*':
+        users.pop(conexao.nick.lower(), None)
+
+    # Remove o usuário de cada canal em que estava inscrito
+    for canal in list(user_channels.get(conexao, [])):
+        if canal in channels:
+            channels[canal].remove(conexao)
+            # Passo 10: canal vazio → removido do dicionário
+            if not channels[canal]:
+                del channels[canal]
+
+    # Remove a entrada de user_channels do usuário
+    user_channels.pop(conexao, None)
+
+    conexao.fechar()
 
 def conexao_aceita(conexao):
     print(conexao, 'nova conexão')
 
-    # Note que, no Python, atributos NÃO precisam ser previamente declarados na classe!
-    # Se precisar, esta função é o melhor local para adicionar novos atributos ao objeto conexao.
-    #
-    # Por exemplo, para armazenar o nick do usuário:
-    conexao.nick = b'*'
-
-    # Fique à vontade para adicionar mais atributos, se necessário.
+    conexao.nick   = b'*'
+    conexao.buffer = b''
 
     conexao.registrar_recebedor(dados_recebidos)
 
-
+# ==============================================================================
+# INICIALIZAÇÃO DO SERVIDOR
+# ==============================================================================
 servidor = Servidor(6667)
 servidor.registrar_monitor_de_conexoes_aceitas(conexao_aceita)
 asyncio.get_event_loop().run_forever()
